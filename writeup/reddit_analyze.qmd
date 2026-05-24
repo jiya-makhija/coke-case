@@ -1,0 +1,245 @@
+---
+title: "Coke Zero Formula Change: Reddit Sentiment Analysis"
+subtitle: "A Difference-in-Differences Study Using Pepsi Zero/Max as Control"
+author: "Falcon Foods — Data Science Advisory"
+date: today
+format:
+  pdf:
+    toc: true
+    number-sections: true
+    colorlinks: true
+    geometry: margin=1in
+execute:
+  echo: false
+  warning: false
+  message: false
+
+knitr:
+  opts_chunk:
+    tidy: false
+---
+
+```{r ex-2b-setup}
+if (!requireNamespace("here", quietly = TRUE))
+  install.packages("here", repos = "https://cloud.r-project.org")
+
+library(here)
+library(tidyverse)
+
+reddit <- read_csv(here("data", "coke_pepsi_reddit_all.csv"))
+```
+
+# Data Overview
+
+We draw on a corpus of Reddit posts and comments scraped from the PullPush archive, covering two event windows: the **2017 Coke Zero rebrand** and the **2021 formula reformulation**. Pepsi Zero/Max serves as the control group under the parallel-trends assumption that, absent Coca-Cola's product changes, Coke Zero and Pepsi Zero/Max sentiment would have evolved similarly.
+
+Each row is one Reddit post or comment matched by a Coke Zero or Pepsi Zero/Max search term. Columns include: `id`, `type` (post/comment), `subreddit`, `author`, `title`, `text`, `score`, `comments`, `created_utc`, `term`, `group` (treatment/control), and `window`.
+
+## Schema Confirmation
+
+```{r ex-2c-cocacola, echo=TRUE}
+reddit |>
+  filter(subreddit == "cocacola") |>
+  glimpse()
+```
+
+## Corpus Summary
+
+```{r ex-2d-summary, echo=TRUE}
+# Total row count
+nrow(reddit)
+
+# Share of posts vs. comments
+reddit |>
+  count(type) |>
+  mutate(share = round(n / sum(n), 3))
+
+# Date range
+range(as.POSIXct(reddit$created_utc, origin = "1970-01-01", tz = "UTC"))
+```
+
+## Earliest Posts and Comments — r/cocacola
+
+The six earliest records from r/cocacola give a ground-level sense of the data's structure and tone before any processing.
+
+```{r ex-2e-earliest}
+cocacola <- reddit |>
+  filter(subreddit == "cocacola") |>
+  mutate(date = format(as.POSIXct(created_utc, origin = "1970-01-01", tz = "UTC"), "%Y-%m-%d"))
+
+earliest <- bind_rows(
+  cocacola |> filter(type == "comment") |> slice_min(created_utc, n = 3),
+  cocacola |> filter(type == "post")    |> slice_min(created_utc, n = 3)
+) |>
+  arrange(type, created_utc)
+
+for (i in seq_len(nrow(earliest))) {
+  row <- earliest[i, ]
+  cat(sprintf("**[%s] %s | %s | score: %s | %s**\n",
+              row$type, row$subreddit, row$author, row$score, row$date))
+  if (!is.na(row$title) && nchar(row$title) > 0)
+    cat(sprintf("Title: %s\n", row$title))
+  cat(sprintf("%s\n\n", row$text))
+}
+```
+
+# Data Cleaning
+
+## Step 1: Text Normalization {#sec-strip}
+
+Reddit text contains substantial noise — URLs, markdown syntax, user mentions, and HTML entities — that carries no sentiment signal but consumes tokens and inflates API cost. We strip this noise while preserving `>` quote markers, which signal that a user is quoting someone else rather than expressing their own view.
+
+```{r ex-3a-strip, echo=TRUE}
+text_orig <- reddit$text
+
+clean_text <- function(x) {
+  x |>
+    str_replace_all("\\[([^\\]]+)\\]\\([^)]+\\)", "\\1") |>
+    str_replace_all("https?://\\S+", "") |>
+    str_replace_all("[ur]/\\w+", "") |>
+    str_replace_all("[*_`]+", "") |>
+    str_replace_all("(?m)^#+\\s*", "") |>
+    str_replace_all("&amp;",  "&") |>
+    str_replace_all("&lt;",   "<") |>
+    str_replace_all("&gt;",   ">") |>
+    str_replace_all("&quot;", "\"") |>
+    str_replace_all("&#39;",  "'") |>
+    str_replace_all("&nbsp;", " ") |>
+    str_replace_all("[ \\t]+", " ") |>
+    str_trim()
+}
+
+chars_before <- sum(nchar(reddit$text), na.rm = TRUE)
+
+reddit <- reddit |>
+  mutate(
+    text  = clean_text(text),
+    title = clean_text(title)
+  )
+
+chars_after   <- sum(nchar(reddit$text), na.rm = TRUE)
+chars_removed <- chars_before - chars_after
+
+cat(sprintf("Characters before cleaning: %s\n", format(chars_before,  big.mark = ",")))
+cat(sprintf("Characters after cleaning:  %s\n", format(chars_after,   big.mark = ",")))
+cat(sprintf("Characters removed:         %s\n", format(chars_removed, big.mark = ",")))
+```
+
+## Step 2: Deduplication
+
+Reddit exhibits two distinct duplication pathologies that would inflate volume counts and distort sentiment estimates if left uncorrected.
+
+**Pass 1 — Self-amplification** (same text, same author, any subreddit): A single user republishing their own content across multiple communities. One human voice should count once.
+
+```{r ex-3b-dedup-pass1, echo=TRUE}
+n_before <- nrow(reddit)
+reddit   <- reddit |> distinct(text, author, .keep_all = TRUE)
+n_after  <- nrow(reddit)
+
+cat(sprintf("Pass 1 (same text + author)\n"))
+cat(sprintf("  Rows before:  %s\n", format(n_before,          big.mark = ",")))
+cat(sprintf("  Rows after:   %s\n", format(n_after,           big.mark = ",")))
+cat(sprintf("  Rows dropped: %s\n", format(n_before - n_after, big.mark = ",")))
+```
+
+**Pass 2 — Coordinated inauthentic behavior** (same text, same subreddit, any author): Multiple accounts posting identical content within a single community — bots, sock puppets, or astroturfers manufacturing the appearance of organic consensus.
+
+```{r ex-3b-dedup-pass2, echo=TRUE}
+n_before <- nrow(reddit)
+reddit   <- reddit |> distinct(text, subreddit, .keep_all = TRUE)
+n_after  <- nrow(reddit)
+
+cat(sprintf("Pass 2 (same text + subreddit)\n"))
+cat(sprintf("  Rows before:  %s\n", format(n_before,           big.mark = ",")))
+cat(sprintf("  Rows after:   %s\n", format(n_after,            big.mark = ",")))
+cat(sprintf("  Rows dropped: %s\n", format(n_before - n_after, big.mark = ",")))
+
+write_csv(reddit, here("data", "coke_pepsi_reddit_cleaned.csv"))
+cat(sprintf("\nSaved: coke_pepsi_reddit_cleaned.csv\n"))
+```
+
+# Pre-Flight Checks
+
+## Corpus Trim: Dropping Extreme Outliers {#sec-trim}
+
+Posts in the top 1% by character length are disproportionately long rants, copy-pasta walls, or automated content. They would consume a outsized share of API tokens without contributing proportionate analytical value. We drop them before scoring.
+
+```{r ex-5-trim, echo=TRUE}
+n_before <- nrow(reddit)
+cutoff   <- quantile(nchar(reddit$text), 0.99, na.rm = TRUE)
+
+reddit <- reddit |> filter(nchar(text) <= cutoff)
+n_after  <- nrow(reddit)
+
+cat(sprintf("Top 1%% cutoff:        %s characters\n", format(cutoff,             big.mark = ",")))
+cat(sprintf("Rows before trimming: %s\n",              format(n_before,          big.mark = ",")))
+cat(sprintf("Rows after trimming:  %s\n",              format(n_after,           big.mark = ",")))
+cat(sprintf("Rows dropped:         %s\n",              format(n_before - n_after, big.mark = ",")))
+
+write_csv(reddit, here("data", "coke_pepsi_reddit_trimmed.csv"))
+```
+
+## Cleaned vs. Trimmed Corpus
+
+```{r ex-5-confirm, echo=TRUE}
+cleaned <- read_csv(here("data", "coke_pepsi_reddit_cleaned.csv"), show_col_types = FALSE)
+trimmed <- read_csv(here("data", "coke_pepsi_reddit_trimmed.csv"), show_col_types = FALSE)
+
+cat(sprintf("coke_pepsi_reddit_cleaned.csv: %s rows\n", 
+format(nrow(cleaned),  big.mark = ",")))
+cat(sprintf("coke_pepsi_reddit_trimmed.csv: %s rows\n", 
+format(nrow(trimmed), big.mark = ",")))
+cat(sprintf("Difference: %s rows\n", 
+format(nrow(cleaned) - nrow(trimmed),  big.mark = ",")))
+```
+
+## API Cost and Time Estimate {#sec-cost}
+
+Before committing to the API run, we estimate its cost and wall-clock time against the alternative of human labeling.
+
+```{r ex-6a-cost, echo=TRUE}
+n               <- nrow(reddit)
+avg_tok         <- mean(nchar(reddit$text), na.rm = TRUE) / 4
+fixed_prompt_in <- 800
+T_in            <- n * (avg_tok + fixed_prompt_in)
+tokens_out      <- 30
+T_out           <- n * tokens_out
+p_in            <- 0.25
+p_out           <- 2.00
+floor_h         <- T_in / 200000 / 60
+cost            <- T_in / 1e6 * p_in + T_out / 1e6 * p_out
+
+cat("=== API Estimate ===\n")
+cat(sprintf("  Rows:                   %s\n",        format(n,            big.mark = ",")))
+cat(sprintf("  Avg tokens / row:       %.1f\n",       avg_tok))
+cat(sprintf("  Total input tokens:     %s\n",        format(round(T_in),  big.mark = ",")))
+cat(sprintf("  Total output tokens:    %s\n",        format(round(T_out), big.mark = ",")))
+cat(sprintf("  Wall-clock floor:       %.2f hours\n", floor_h))
+cat(sprintf("  Estimated cost:         $%.2f\n",      cost))
+```
+
+```{r ex-6b-human, echo=TRUE}
+n_trim       <- nrow(reddit)
+total_words  <- sum(str_count(reddit$text, "[^[:space:]]+"), na.rm = TRUE)
+wpm          <- 238
+min_per_item <- 2
+wage         <- 15
+platform_fee <- 0.20
+human_hours  <- (total_words / wpm + n_trim * min_per_item) / 60
+human_cost   <- human_hours * wage * (1 + platform_fee)
+
+cat("=== Human Estimate ===\n")
+cat(sprintf("  Total words:            %s\n",  format(total_words, big.mark = ",")))
+cat(sprintf("  Person-hours required:  %.1f\n", human_hours))
+cat(sprintf("  Total cost:             $%.2f\n", human_cost))
+
+cat("\n=== AI vs. Human ===\n")
+cat(sprintf("  AI cost:                $%.2f\n",      cost))
+cat(sprintf("  Human cost:             $%.2f\n",      human_cost))
+cat(sprintf("  Cost reduction:         %.1f%%\n",     (human_cost - cost)  / human_cost * 100))
+cat(sprintf("  AI wall-clock floor:    %.2f hours\n", floor_h))
+cat(sprintf("  Human hours:            %.1f hours\n", human_hours))
+cat(sprintf("  Time reduction:         %.1f%%\n",     (human_hours - floor_h) / human_hours * 100))
+```
+
+The cost differential is not marginal — it is structural. Hand-labeling ~54,000 rows at a careful pace would require hundreds of person-hours and thousands of dollars in analyst wages and platform fees. The API run covers the same corpus in under an hour at a cost measured in dollars. This is the core economic case for LLM-assisted analysis: it does not replace expert judgment, but it makes expert-quality classification economically feasible at a scale that was previously impractical without a large research team.
